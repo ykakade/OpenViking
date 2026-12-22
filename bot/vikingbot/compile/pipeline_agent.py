@@ -8,20 +8,25 @@ import re
 from collections.abc import Iterable
 from copy import copy
 
-from openviking.core.namespace import classify_uri
+from openviking.core.namespace import classify_uri, relative_uri_path
+from openviking.session.memory.utils.content_visibility import visible_content
+from openviking_cli.exceptions import OpenVikingError
 from vikingbot.agent.tools.base import Tool
 from vikingbot.agent.tools.compile import CompileChildTool, CompileImageReadTool
 from vikingbot.agent.tools.ov_file import VikingMultiReadTool
 from vikingbot.agent.tools.registry import ToolRegistry
 from vikingbot.compile import citations
+from vikingbot.compile.hashing import content_hash
 from vikingbot.compile.loop import CompileReadTool
 from vikingbot.compile.models import COMPILE_DRAFT_ROOT, RESULT_JSON
 from vikingbot.compile.page_plan import document_id
 from vikingbot.compile.renderer import (
     ROOT_INDEX_PATH,
     normalize_conflict_blocks,
+    output_path_key,
     validate_resource_markdown,
 )
+from vikingbot.compile.runner import AgentJob
 from vikingbot.compile.skill_resources import EvidenceReader
 
 
@@ -178,10 +183,8 @@ class StoredPageTool(Tool):
         return result
 
 
-async def worker_tools(
-    runtime, output_root, readonly_paths, data, sources=None, *, bundle=None, bundle_refs=()
-):
-    """Return the tools of one worker and its target reader.
+async def worker_tools(runtime, job):
+    """Return the tools of one worker job and its target reader.
 
     The target reader is returned as well because it records the revisions of the target
     files the worker saw, which the pipeline compares before it publishes. A worker whose
@@ -189,6 +192,10 @@ async def worker_tools(
     """
     if not runtime.skill_dir:
         raise ValueError("The compile pipeline must prepare the Skill before it starts workers")
+    # Each staged file of the job is readable under the attempt root of its output directory.
+    root = posixpath.dirname(job.output)
+    assignment = json.loads(job.files["assignment.json"])
+    bundle = assignment.get("bundle")
     registry = ToolRegistry(config=runtime.loop.config)
     # The task prepared the Skill once, so every worker reads its attachments from that copy.
     read_roots = (runtime.skill_dir,)
@@ -198,23 +205,29 @@ async def worker_tools(
         if tool is None:
             raise ValueError(f"Compile requires {name}")
         child = CompileChildTool(
-            StoredPageTool(tool, runtime.files.sandbox, runtime.target, sources=sources),
-            output_root,
+            StoredPageTool(tool, runtime.files.sandbox, runtime.target, sources=job.cite),
+            job.output,
             merge_only=True,
-            readonly_paths=readonly_paths,
+            readonly_paths={path: f"{root}/{path}" for path in job.files},
             read_roots=read_roots,
         )
         if name == "read_file" and recovery and bundle:
             child = RecoveryReadTool(
                 child,
                 bundle=bundle,
-                refs=bundle_refs,
+                refs=[
+                    item["id"]
+                    for item in assignment.get("inputs", [])
+                    if isinstance(item, dict)
+                    and "id" in item
+                    and (item.get("payload") or {}).get("media_kind") != "image"
+                ],
                 evidence=runtime.recovery_evidence,
             )
         registry.register(child)
     reader = EvidenceReader(
         runtime.files,
-        data,
+        assignment,
         recovery_evidence=(
             runtime.recovery_evidence if (runtime.changes or {}).get("recovery_sources") else None
         ),
@@ -434,6 +447,32 @@ async def resolve_output_citations(
             raise InvalidDraft(rejection)
 
 
+async def existing_targets(runtime, assignment, files) -> dict[str, str]:
+    """Stage the existing target pages an assignment names and return their revisions.
+
+    Only a runner that cannot report the target pages the worker read gets every page the
+    assignment names, so each draft it returns is published against the revision staged here.
+    """
+    uris = list(assignment.get("historical_files") or [])
+    for page in assignment.get("pages") or []:
+        uri = runtime.existing_target_uris.get(output_path_key(page["path"]))
+        if uri:
+            uris.append(uri)
+    revisions = {}
+    for uri in dict.fromkeys(uris):
+        try:
+            raw = await runtime.client.download_bytes(uri)
+        except OpenVikingError as exc:
+            if exc.code != "NOT_FOUND":
+                raise
+            continue
+        files[f"target/{relative_uri_path(runtime.target, uri)}"] = visible_content(
+            raw.decode("utf-8"), uri=uri
+        )
+        revisions[uri] = content_hash(raw)
+    return revisions
+
+
 async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
     """Run the worker and return its output root, summary and observed target revisions."""
     root = f"{COMPILE_DRAFT_ROOT}/{attempt_id}"
@@ -441,7 +480,8 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
     sandbox = runtime.files.sandbox
     assignment = dict(data)
     assignment["documents"] = []
-    readonly_paths = {"assignment.json": f"{root}/assignment.json"}
+    # The job carries each staged file by the path the worker sees it under.
+    files: dict[str, str] = {}
     inputs = data.get("inputs", [])
     documents = data.get("documents", [])
     drafts = [await sandbox.read_file(doc["workspace_path"]) for doc in documents]
@@ -463,7 +503,7 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
                 "worker_summary": document["worker_summary"],
             }
         )
-        readonly_paths[path] = f"{root}/{path}"
+        files[path] = draft
     bundle = (
         await _write_bundle(runtime, root, inputs, numbered if markers else None)
         if stage == "map"
@@ -471,28 +511,9 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
     )
     if bundle:
         assignment["bundle"] = bundle
-        readonly_paths[bundle] = f"{root}/{bundle}"
-    bundle_refs = (
-        [
-            item["id"]
-            for item in inputs
-            if isinstance(item, dict)
-            and "id" in item
-            and (item.get("payload") or {}).get("media_kind") != "image"
-        ]
-        if bundle
-        else ()
-    )
-    await sandbox.write_file(f"{root}/assignment.json", json.dumps(assignment, ensure_ascii=False))
-    registry, target_reader = await worker_tools(
-        runtime,
-        output_root,
-        readonly_paths,
-        data,
-        sources,
-        bundle=bundle,
-        bundle_refs=bundle_refs,
-    )
+        files[bundle] = await sandbox.read_file(f"{root}/{bundle}")
+    files["assignment.json"] = json.dumps(assignment, ensure_ascii=False)
+    await sandbox.write_file(f"{root}/assignment.json", files["assignment.json"])
     reading = (
         "Read assignment.json with read_file, then read the whole shard bundle it names with "
         "one read_file call. View image sources with read_evidence. "
@@ -520,9 +541,29 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
             "content": "Process assignment.json and write the requested Markdown files.",
         },
     ]
-    final = await runtime.run_agent(
-        stage, registry, worker=worker, attempt_id=attempt_id, messages=messages
+    revisions: dict[str, str] = {}
+    if not runtime.runner.tracks_target_reads:
+        revisions.update(await existing_targets(runtime, assignment, files))
+    job = AgentJob(
+        stage=stage,
+        worker=worker,
+        attempt_id=attempt_id,
+        messages=messages,
+        files=files,
+        output=output_root,
+        max_iterations=runtime.turn_budget,
+        cite=sources,
+        reads=(runtime.request.skill, runtime.target),
     )
+
+    async def run():
+        """Run the job and keep the first revision seen of each target page the worker read."""
+        reply = await runtime.run_agent(job)
+        for uri, revision in reply.target_revisions.items():
+            revisions.setdefault(uri, revision)
+        return reply.text
+
+    final = await run()
     # A page the pipeline would drop for a missing citation is corrected while the worker
     # still holds the sources in its context.
     merging = len(documents) > 1
@@ -534,16 +575,14 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
         problems = await output_problems(runtime, output_root, numbered.values(), merging=merging)
         if not problems:
             break
-        messages = runtime.loop.context.add_assistant_message(messages, final, [])
-        messages.append(
+        job.messages = runtime.loop.context.add_assistant_message(job.messages, final, [])
+        job.messages.append(
             {
                 "role": "user",
                 "content": " ".join(problems) + " Then finish with a brief completion message.",
             }
         )
-        final = await runtime.run_agent(
-            stage, registry, worker=worker, attempt_id=attempt_id, messages=messages
-        )
+        final = await run()
     if final is None:
         raise InvalidDraft(f"{stage}: worker exhausted its turn budget before completion")
     if sources is not None:
@@ -553,4 +592,4 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
         problems = await output_problems(runtime, output_root, numbered.values(), merging=merging)
         if problems:
             raise InvalidDraft(" ".join(problems))
-    return output_root, final, target_reader.target_revisions
+    return output_root, final, revisions

@@ -15,7 +15,6 @@ import httpx
 
 from openviking.core.namespace import relative_uri_path
 from openviking_cli.exceptions import OpenVikingError
-from vikingbot.agent.tools.filesystem import ReadFileTool
 from vikingbot.compile.hashing import content_hash, digest
 from vikingbot.compile.pipeline_io import bounded_jobs
 from vikingbot.compile.renderer import declared_frontmatter, output_path_key, output_title_key
@@ -444,9 +443,7 @@ class Shuffle:
                 {"documents": descriptions, "assignments": assigned},
                 RouteResponse,
                 validate,
-                reader=ReadFileTool(
-                    allowed_paths=frozenset(documents[i].workspace_path for i in selected)
-                ),
+                reads=[documents[i].workspace_path for i in selected],
             )
             return response.decisions
 
