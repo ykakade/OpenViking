@@ -18,7 +18,7 @@ from vikingbot.agent.tools.registry import ToolRegistry
 from vikingbot.compile import citations
 from vikingbot.compile.hashing import content_hash
 from vikingbot.compile.loop import CompileReadTool
-from vikingbot.compile.models import COMPILE_DRAFT_ROOT, RESULT_JSON
+from vikingbot.compile.models import COMPILE_DRAFT_ROOT, RESULT_JSON, AgentJob
 from vikingbot.compile.page_plan import document_id
 from vikingbot.compile.renderer import (
     ROOT_INDEX_PATH,
@@ -26,7 +26,6 @@ from vikingbot.compile.renderer import (
     output_path_key,
     validate_resource_markdown,
 )
-from vikingbot.compile.runner import AgentJob
 from vikingbot.compile.skill_resources import EvidenceReader
 
 
@@ -160,27 +159,32 @@ class StoredPageTool(Tool):
         result = await self.tool.execute(tool_context, **kwargs)
         if not (should_check and result.startswith("Successfully ")):
             return result
+        content = await self.sandbox.read_file_bytes(path)
         try:
-            content = await self.sandbox.read_file_bytes(path)
-            is_result = path.rsplit("/", 1)[-1] == RESULT_JSON
-            stored = (
-                self._stored_result(content.decode("utf-8"))
-                if is_result
-                else self._stored_page(content.decode("utf-8"))
-            )
-            if not is_result:
-                rejection = validate_resource_markdown(path, stored.encode("utf-8"))
-                if rejection:
-                    raise ValueError(rejection)
+            stored = self.stored(path, content)
         except ValueError:
             if previous is None:
                 await self.sandbox.remove_tree(path)
             else:
                 await self.sandbox.write_file_bytes(path, previous)
             raise
-        if stored.encode("utf-8") != content:
-            await self.sandbox.write_file(path, stored)
+        if stored != content:
+            await self.sandbox.write_file_bytes(path, stored)
         return result
+
+    def stored(self, path, content: bytes) -> bytes:
+        """Return a page or manifest as publication keeps it, refusing what publication refuses."""
+        is_result = path.rsplit("/", 1)[-1] == RESULT_JSON
+        if not self.checks or not (is_result or path.lower().endswith(".md")):
+            return content
+        text = content.decode("utf-8")
+        if is_result:
+            return self._stored_result(text).encode("utf-8")
+        stored = self._stored_page(text)
+        rejection = validate_resource_markdown(path, stored.encode("utf-8"))
+        if rejection:
+            raise ValueError(rejection)
+        return stored.encode("utf-8")
 
 
 async def worker_tools(runtime, job):
