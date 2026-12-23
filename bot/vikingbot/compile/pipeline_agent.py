@@ -518,25 +518,34 @@ async def write_drafts(runtime, system, data, *, stage, worker, attempt_id):
         files[bundle] = await sandbox.read_file(f"{root}/{bundle}")
     files["assignment.json"] = json.dumps(assignment, ensure_ascii=False)
     await sandbox.write_file(f"{root}/assignment.json", files["assignment.json"])
-    reading = (
-        "Read assignment.json with read_file, then read the whole shard bundle it names with "
-        "one read_file call. View image sources with read_evidence. "
-        if bundle
-        else "Read assignment.json with read_file. "
-        "Read all assigned materials. For large files, read in pages with read_file "
-        "or openviking_multi_read using offset and limit; continue from the next offset. "
-    )
+    if getattr(runtime.runner, "file_tools", True):
+        reading = (
+            "Read assignment.json with read_file, then read the whole shard bundle it names with "
+            "one read_file call. View image sources with read_evidence. "
+            if bundle
+            else "Read assignment.json with read_file. "
+            "Read all assigned materials. For large files, read in pages with read_file "
+            "or openviking_multi_read using offset and limit; continue from the next offset. "
+        )
+        writing = "Use write_file and edit_file for deliverable Markdown, "
+        skill = f"The Skill's files are under {runtime.skill_dir}. "
+    else:
+        # A remote agent has its own tools and gets every staged file in its run message.
+        reading = "The run message holds assignment.json and every assigned material in full. "
+        writing = "Deliverable Markdown goes in this run's output, "
+        skill = ""
     messages = [
         {
             "role": "system",
             "content": system + "\n" + reading + "assignment.json and assigned inputs/ paths "
-            "are read-only. Use write_file and edit_file for deliverable Markdown, "
-            "with paths relative to the publication destination. Write only .md files and "
+            "are read-only. "
+            + writing
+            + "with paths relative to the publication destination. Write only .md files and "
             "the optional result.json at the root. Never prefix paths with to/. Read and edit your "
             "outputs using the same paths. Write one file per response, and only "
             "deliverables, without scratch files. "
             f"The current time is {runtime.timestamp}; do not run a command to read it. "
-            f"The Skill's files are under {runtime.skill_dir}. "
+            + skill
             + "Finish with a brief completion message after all writes succeed. "
             "A completion message alone does not produce files.",
         },
