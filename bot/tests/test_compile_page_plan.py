@@ -233,3 +233,31 @@ async def test_a_large_group_is_merged_in_batches_without_a_source_list():
     runtime.generate = keep_separate
     outputs = await reduce_op.run(runtime, node, [Group("h", drafts, [])])
     assert outputs == drafts
+
+
+async def test_page_planning_assigns_documents_in_batches_of_the_configured_size():
+    calls = []
+
+    async def ask(stage, system, data, schema):
+        calls.append(list(data["documents"]))
+        return schema.model_validate(
+            {
+                "pages": [
+                    {
+                        "path": f"p{len(calls)}.md",
+                        "title": "P",
+                        "type": "concept",
+                        "documents": list(data["documents"]),
+                    }
+                ]
+            }
+        )
+
+    documents = {
+        f"d{n}": {"id": f"u{n}.md", "abstract": "a", "overview": "", "head": "h", "title": "T"}
+        for n in range(5)
+    }
+    plan = await plan_pages(ask, documents, batch_size=2)
+
+    assert [len(batch) for batch in calls] == [2, 2, 1]
+    assert sorted(page.path for page in plan.pages) == ["p1.md", "p2.md", "p3.md"]

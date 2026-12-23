@@ -70,6 +70,9 @@ from vikingbot.compile.renderer import (
 from vikingbot.compile.results import Document, Source
 from vikingbot.compile.runner import EmbeddedAgentRunner, HttpAgentRunner
 
+# Extra chances for an agent that ends its turn without any reply.
+EMPTY_REPLY_RETRIES = 1
+
 _PLANNER = (
     """Choose the simplest stage sequence that fulfills the authoritative Skill and
 user instruction. Sources are prepared text ranges and image references. Only their
@@ -353,11 +356,25 @@ class Pipeline:
             max_iterations=max_iterations or self.turn_budget,
         )
         spent = 0
+        empty_replies = 0
         while spent < job.max_iterations:
             checked = False
             reply = await self.run_agent(job, on_plain_text=check_reply)
             spent += max(reply.iterations, 1)
-            if result is not None or checked or not (reply.text or "").strip():
+            if not (reply.text or "").strip() and not checked:
+                # An agent that ends its turn without a reply gets one more chance to answer.
+                empty_replies += 1
+                if empty_replies > EMPTY_REPLY_RETRIES:
+                    break
+                job.messages.append(
+                    {
+                        "role": "user",
+                        "content": "Your previous reply was empty. Reply with the JSON object and "
+                        "nothing else.",
+                    }
+                )
+                continue
+            if result is not None or checked:
                 break
             # A runner that returns a reply no hook checked gets the same correction here.
             decision, last_error = check(reply.text)
@@ -593,7 +610,9 @@ class Pipeline:
                     self.page_plan = restored
                     return restored
         existing = await self.existing_pages()
-        plan = await plan_pages(self.ask, described, existing=existing)
+        plan = await plan_pages(
+            self.ask, described, existing=existing, batch_size=self.limits.plan_batch_size
+        )
         try:
             plan = await split_oversize_pages(
                 self.ask, plan, described, concurrency=self.limits.source_concurrency
