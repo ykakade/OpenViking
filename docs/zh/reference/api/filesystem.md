@@ -4,7 +4,7 @@ description: 浏览、查看、打标、创建、复制、移动、删除 viking
 
 # 文件系统与 WebDAV API
 
-提供 `viking://` 虚拟文件系统的类 Unix 操作及面向 `viking://resources` 的精简 WebDAV 适配层。读取或写入文件正文见[资源与内容 API](content.md)。
+提供 `viking://` 虚拟文件系统的类 Unix 操作及面向资源的精简 WebDAV 适配层。读取或写入文件正文见[资源与内容 API](content.md)。
 
 - **有效权限 `access`**：`ls`、`tree` 和 `stat` 在 `original` 与 `agent` 输出中均返回 `access`（`denied`、`container`、`read`、`write`、`manage`），`simple=true` 不返回。在共享 `viking://resources` 中，无权读取的直接子项以 `{"name", "isDir", "uri", "access": "denied"}` 占位返回，直接 `stat`/`read` 返回 `403`；`container` 仅允许展开目录以到达获授权后代。底层 `mode` 不代表调用方权限。
 - **命名空间规则**：`viking://system` 对所有角色可读，对账号角色（含 `ADMIN`）只读，由服务端 `ROOT` 管理（管理员可在 `viking://system/memory/memory_templates/custom/` 或通过[管理 API](admin.md) 发布自定义记忆模板）。托管 MCP 工具目录（`viking://agent/tools` 与个人目录下 `tools`）及通用 Skill 路径禁止直接执行文件系统变更。在大小写不敏感的 `localfs` 上，仅大小写不同的路径别名可能命中同一底层条目。
@@ -444,7 +444,20 @@ curl -X POST http://localhost:1933/api/v1/fs/mv \
 
 ## WebDAV（资源命名空间）
 
-面向 `viking://resources` 的精简 WebDAV 适配层（不含 memories、skills、sessions）。除 `OPTIONS` 外沿用标准鉴权头，路径禁止逃逸 `/webdav/resources`（含 `..`、反斜杠或盘符返回 `400`）。派生与内部文件（`.abstract.md`、`.overview.md`、`.path.ovlock`、多写元数据）在 `PROPFIND` 中隐藏且直接访问返回 `404`；用户自建隐藏文件保持可见。`PUT` 仅接受 UTF-8 文本，要求父目录已存在（先 `MKCOL`），并触发语义与向量更新。WebDAV 为协议入口，不提供 SDK 封装。
+默认面向 `viking://resources` 的精简 WebDAV 适配层（不含 memories、skills、sessions）。除 `OPTIONS` 外使用标准鉴权头或 HTTP Basic，路径禁止逃逸 `/webdav/resources`（含 `..`、反斜杠或盘符返回 `400`）。派生与内部文件（`.abstract.md`、`.overview.md`、`.path.ovlock`、多写元数据）在 `PROPFIND` 中隐藏且直接访问返回 `404`；用户自建隐藏文件保持可见。`PUT` 仅接受 UTF-8 文本，要求父目录已存在（先 `MKCOL`），并触发语义与向量更新。WebDAV 为协议入口，不提供 SDK 封装。
+
+### 桌面客户端
+
+在 `ov.conf` 中设置以下字段，再用 WebDAV 客户端连接 `http://<host>:1933/webdav/resources/`：
+
+| 字段 | 默认值 | 作用 |
+|---|---|---|
+| `server.webdav.root` | `"shared"` | `"shared"` 提供 `viking://resources`；`"user"` 提供调用者自己的 `viking://~/resources` |
+| `server.webdav.read_only` | `false` | 设为 `true` 时，`PUT`、`DELETE`、`MKCOL`、`MOVE` 返回 `403`，且不再出现在 `Allow` 中 |
+
+- **凭据**：Basic 密码填 API Key。`api_key` 模式下用户名任意；`ldap` 模式下填 LDAP 用户名和密码。
+- **浏览器**：带 `Origin` 请求头的 Basic 请求返回 `403`。Web 应用须使用 `X-API-Key` 或 Bearer Token。
+- **传输**：Basic 不加密密钥，非本机访问请使用 HTTPS。
 
 ### 支持方法矩阵
 
@@ -463,6 +476,8 @@ curl -X POST http://localhost:1933/api/v1/fs/mv \
 | Header | 方向 | 适用方法 | 必填 | 说明 |
 |---|---|---|---|---|
 | `X-API-Key` | 请求 | 除 `OPTIONS` 外全部 | 视鉴权模式 | 标准 OpenViking 鉴权请求头 |
+| `Authorization` | 请求 | 除 `OPTIONS` 外全部 | 视鉴权模式 | `Bearer <key>`，或以 API Key 为密码的 `Basic` |
+| `WWW-Authenticate` | 响应 | 所有 `401` | — | `Basic` 质询，桌面客户端据此提示输入凭据 |
 | `Depth` | 请求 | `PROPFIND` | 否 | `0` 仅返回目标本身；`1`（默认）包含直接子项 |
 | `Destination` | 请求 | `MOVE` | 是 | `/webdav/resources` 下的目标路径或 URL |
 | `Overwrite` | 请求 | `MOVE` | 否 | `T`（默认）覆盖已有目标；`F` 时目标存在返回 `412` |

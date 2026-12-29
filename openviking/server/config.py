@@ -396,6 +396,22 @@ class TempUploadConfig(BaseModel):
     ttl_seconds: int = Field(2 * 24 * 60 * 60, ge=0)
 
 
+class WebDAVConfig(BaseModel):
+    """WebDAV adapter configuration."""
+
+    root: Literal["shared", "user"] = Field(
+        default="shared",
+        description=(
+            "Resource tree served at /webdav/resources: 'shared' is viking://resources, "
+            "'user' is the authenticated user's viking://~/resources."
+        ),
+    )
+    read_only: bool = Field(
+        default=False,
+        description="Reject PUT, DELETE, MKCOL, and MOVE with 403.",
+    )
+
+
 class ToolOutputExternalizationConfig(BaseModel):
     """External storage controls for oversized tool outputs."""
 
@@ -507,6 +523,7 @@ class ServerConfig(BaseModel):
     public_base_url: Optional[str] = None
     upload_signed_ttl_seconds: int = 600
     temp_upload: TempUploadConfig = Field(default_factory=TempUploadConfig)
+    webdav: WebDAVConfig = Field(default_factory=WebDAVConfig)
     pack: PackConfig = Field(default_factory=PackConfig)
     user_config_defaults: UserConfigDefaults = Field(default_factory=UserConfigDefaults)
     agent_evolution: AgentEvolutionConfig = Field(default_factory=AgentEvolutionConfig)

@@ -4,7 +4,7 @@ description: HTTP and SDK API reference for browsing, inspecting, tagging, creat
 
 # Filesystem & WebDAV API
 
-Unix-like operations over the `viking://` virtual filesystem and a minimal WebDAV adapter for `viking://resources`. For reading and writing file bodies, see [Resources & Content API](content.md).
+Unix-like operations over the `viking://` virtual filesystem and a minimal WebDAV adapter for resources. For reading and writing file bodies, see [Resources & Content API](content.md).
 
 - **Effective `access`**: `ls`, `tree`, and `stat` include `access` (`denied`, `container`, `read`, `write`, `manage`) in `original` and `agent` outputs (omitted when `simple=true`). In shared `viking://resources`, unreadable direct children appear as `{"name", "isDir", "uri", "access": "denied"}` placeholders; direct `stat`/`read` return `403`. `container` allows expanding a directory only to reach authorized descendants. Underlying `mode` is not the caller's permission.
 - **Namespace rules**: `viking://system` is readable by all roles, read-only to account roles (including `ADMIN`), and managed by `ROOT` (admins publish custom memory templates under `viking://system/memory/memory_templates/custom/` or via [Admin API](admin.md)). Managed MCP tools directories (`viking://agent/tools`, personal `tools`) and generic skill paths reject direct FS mutations. On case-insensitive `localfs`, case-only path aliases may resolve to the same entry.
@@ -444,7 +444,20 @@ curl -X POST http://localhost:1933/api/v1/fs/mv \
 
 ## WebDAV (Resources)
 
-Minimal WebDAV adapter exposing `viking://resources` only (memories, skills, and sessions are excluded). Uses standard auth headers on all methods except `OPTIONS`; paths cannot escape `/webdav/resources` (`..`, backslashes, and drive prefixes return `400`). Derived/internal files (`.abstract.md`, `.overview.md`, `.path.ovlock`, multi-write metadata) are hidden from `PROPFIND` and return `404`; user dot-files remain visible. `PUT` accepts UTF-8 text only, requires existing parent collections (`MKCOL` first), and triggers OpenViking semantic/vector updates. WebDAV is a protocol entry point with no SDK wrapper.
+Minimal WebDAV adapter exposing `viking://resources` by default (memories, skills, and sessions are excluded). Uses standard auth headers or HTTP Basic on all methods except `OPTIONS`; paths cannot escape `/webdav/resources` (`..`, backslashes, and drive prefixes return `400`). Derived/internal files (`.abstract.md`, `.overview.md`, `.path.ovlock`, multi-write metadata) are hidden from `PROPFIND` and return `404`; user dot-files remain visible. `PUT` accepts UTF-8 text only, requires existing parent collections (`MKCOL` first), and triggers OpenViking semantic/vector updates. WebDAV is a protocol entry point with no SDK wrapper.
+
+### Desktop Clients
+
+Set these fields in `ov.conf`, then connect a WebDAV client to `http://<host>:1933/webdav/resources/`:
+
+| Field | Default | Effect |
+|---|---|---|
+| `server.webdav.root` | `"shared"` | `"shared"` serves `viking://resources`; `"user"` serves the caller's own `viking://~/resources` |
+| `server.webdav.read_only` | `false` | `true` rejects `PUT`, `DELETE`, `MKCOL`, and `MOVE` with `403` and drops them from `Allow` |
+
+- **Credentials**: the Basic password is the API key. In `api_key` mode any username works; in `ldap` mode use the LDAP username and password.
+- **Browsers**: a Basic request that carries an `Origin` header returns `403`. Web apps must send `X-API-Key` or a Bearer token.
+- **Transport**: Basic does not encrypt the key. Use HTTPS beyond localhost.
 
 ### Method Matrix
 
@@ -463,6 +476,8 @@ Minimal WebDAV adapter exposing `viking://resources` only (memories, skills, and
 | Header | Direction | Methods | Required | Description |
 |---|---|---|---|---|
 | `X-API-Key` | Request | All except `OPTIONS` | Per auth mode | Standard OpenViking authentication header |
+| `Authorization` | Request | All except `OPTIONS` | Per auth mode | `Bearer <key>`, or `Basic` with the API key as password |
+| `WWW-Authenticate` | Response | Any `401` | — | `Basic` challenge that makes desktop clients prompt for credentials |
 | `Depth` | Request | `PROPFIND` | No | `0` returns target only; `1` (default) includes direct children |
 | `Destination` | Request | `MOVE` | Yes | Target path or URL under `/webdav/resources` |
 | `Overwrite` | Request | `MOVE` | No | `T` (default) overwrites existing target; `F` returns `412` |

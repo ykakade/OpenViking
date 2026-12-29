@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 # SPDX-License-Identifier: AGPL-3.0
-"""Minimal WebDAV adapter for resources scope."""
+"""Minimal WebDAV adapter for shared or user-owned resources."""
 
 from __future__ import annotations
 
@@ -11,11 +11,14 @@ from email.utils import format_datetime
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from fastapi.responses import Response as FastAPIResponse
+from fastapi.routing import APIRoute
 
-from openviking.server.auth import get_request_context
+from openviking.core.namespace import canonical_user_root
+from openviking.server.auth import get_webdav_request_context
+from openviking.server.config import WebDAVConfig
 from openviking.server.dependencies import get_service
 from openviking.server.identity import RequestContext
 from openviking.storage.internal_names import WEBDAV_RESERVED_FILENAMES, is_storage_internal_name
@@ -23,11 +26,45 @@ from openviking.utils.time_utils import parse_iso_datetime
 from openviking_cli.exceptions import InvalidArgumentError, NotFoundError
 from openviking_cli.utils.uri import VikingURI
 
-router = APIRouter(prefix="/webdav/resources", tags=["webdav"])
-
 _DAV_NAMESPACE = "DAV:"
-_WEBDAV_METHODS = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, MOVE"
+_WEBDAV_READ_METHODS = "OPTIONS, PROPFIND, GET, HEAD"
+_WEBDAV_METHODS = f"{_WEBDAV_READ_METHODS}, PUT, DELETE, MKCOL, MOVE"
 _TEXT_MEDIA_FALLBACK = "text/plain; charset=utf-8"
+
+
+def _webdav_config(request: Request) -> WebDAVConfig:
+    return request.app.state.config.webdav
+
+
+class _WebDAVRoute(APIRoute):
+    """Advertise only the read methods on every response of a read-only server."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> FastAPIResponse:
+            response = await handler(request)
+            if _webdav_config(request).read_only:
+                response.headers["Allow"] = _WEBDAV_READ_METHODS
+            return response
+
+        return handle
+
+
+router = APIRouter(prefix="/webdav/resources", tags=["webdav"], route_class=_WebDAVRoute)
+
+
+async def _write_context(
+    request: Request,
+    ctx: RequestContext = Depends(get_webdav_request_context),
+) -> RequestContext:
+    if _webdav_config(request).read_only:
+        raise HTTPException(
+            status_code=403,
+            detail="WebDAV is read-only on this server",
+            headers={**_webdav_headers(), "Allow": _WEBDAV_READ_METHODS},
+        )
+    return ctx
 
 
 def _webdav_headers() -> dict[str, str]:
@@ -69,8 +106,11 @@ def _ensure_exposed_path(resource_path: str) -> None:
         raise NotFoundError(resource_path, "resource")
 
 
-def _resource_uri(resource_path: str) -> str:
-    return "viking://resources" if not resource_path else f"viking://resources/{resource_path}"
+def _resource_uri(request: Request, ctx: RequestContext, resource_path: str) -> str:
+    root = "viking://resources"
+    if _webdav_config(request).root == "user":
+        root = f"{canonical_user_root(ctx)}/resources"
+    return f"{root}/{resource_path}" if resource_path else root
 
 
 def _href_for_path(request: Request, resource_path: str, *, is_dir: bool) -> str:
@@ -183,6 +223,10 @@ async def _safe_stat(service, uri: str, ctx: RequestContext) -> Optional[dict[st
     try:
         return await service.fs.stat(uri, ctx=ctx)
     except (FileNotFoundError, NotFoundError):
+        # Only registered users get preset directories; for the others this root
+        # appears with the first write, and until then it is an empty collection.
+        if uri == f"{canonical_user_root(ctx)}/resources":
+            return {"name": "resources", "isDir": True}
         return None
 
 
@@ -218,7 +262,7 @@ async def options(resource_path: str = ""):
 async def propfind(
     request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(get_webdav_request_context),
 ):
     try:
         normalized_path = _normalized_resource_path(resource_path)
@@ -229,21 +273,25 @@ async def propfind(
         return _error(404, "Not found")
 
     service = get_service()
-    uri = _resource_uri(normalized_path)
+    uri = _resource_uri(request, _ctx, normalized_path)
     stat = await _safe_stat(service, uri, _ctx)
     if stat is None:
         return _error(404, "Not found")
 
     entries = [_entry_from_stat(request, normalized_path, stat)]
     if _depth_header(request) > 0 and stat.get("isDir", False):
-        page = await service.fs.ls(
-            uri,
-            ctx=_ctx,
-            output="original",
-            show_all_hidden=True,
-            node_limit=10000,
-        )
-        for child in _exposed_child_entries(page.entries):
+        try:
+            page = await service.fs.ls(
+                uri,
+                ctx=_ctx,
+                output="original",
+                show_all_hidden=True,
+                node_limit=10000,
+            )
+            children = _exposed_child_entries(page.entries)
+        except (FileNotFoundError, NotFoundError):
+            children = []
+        for child in children:
             child_name = str(child["name"])
             child_path = child_name if not normalized_path else f"{normalized_path}/{child_name}"
             entries.append(_entry_from_stat(request, child_path, child))
@@ -261,7 +309,7 @@ async def propfind(
 async def get_or_head(
     request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(get_webdav_request_context),
 ):
     try:
         normalized_path = _normalized_resource_path(resource_path)
@@ -275,7 +323,7 @@ async def get_or_head(
         return _error(405, "GET is only supported for files")
 
     service = get_service()
-    uri = _resource_uri(normalized_path)
+    uri = _resource_uri(request, _ctx, normalized_path)
     stat = await _safe_stat(service, uri, _ctx)
     if stat is None:
         return _error(404, "Not found")
@@ -285,6 +333,10 @@ async def get_or_head(
     is_head = request.method == "HEAD"
     body = b"" if is_head else await service.fs.read_file_bytes(uri, ctx=_ctx)
     headers = _webdav_headers()
+    # Cached Basic credentials make a stored HTML file run with the reader's access;
+    # an opaque origin keeps its scripts away from the rest of the server.
+    headers["Content-Security-Policy"] = "sandbox"
+    headers["X-Content-Type-Options"] = "nosniff"
     headers["Content-Length"] = str(int(stat.get("size", 0) or 0) if is_head else len(body))
     last_modified = _http_last_modified(str(stat.get("modTime", "") or ""))
     if last_modified:
@@ -302,7 +354,7 @@ async def get_or_head(
 async def put(
     request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(_write_context),
 ):
     try:
         normalized_path = _normalized_resource_path(resource_path)
@@ -322,7 +374,7 @@ async def put(
         return _error(415, "Phase 1 WebDAV only supports UTF-8 text content")
 
     service = get_service()
-    uri = _resource_uri(normalized_path)
+    uri = _resource_uri(request, _ctx, normalized_path)
     stat = await _safe_stat(service, uri, _ctx)
 
     parent_stat = await _ensure_parent_directory(service, uri, _ctx)
@@ -344,8 +396,9 @@ async def put(
 @router.api_route("", methods=["DELETE"])
 @router.api_route("/{resource_path:path}", methods=["DELETE"])
 async def delete(
+    request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(_write_context),
 ):
     try:
         normalized_path = _normalized_resource_path(resource_path)
@@ -359,7 +412,7 @@ async def delete(
         return _error(405, "Deleting the resources root is not supported")
 
     service = get_service()
-    uri = _resource_uri(normalized_path)
+    uri = _resource_uri(request, _ctx, normalized_path)
     stat = await _safe_stat(service, uri, _ctx)
     if stat is None:
         return _error(404, "Not found")
@@ -371,8 +424,9 @@ async def delete(
 @router.api_route("", methods=["MKCOL"])
 @router.api_route("/{resource_path:path}", methods=["MKCOL"])
 async def mkcol(
+    request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(_write_context),
 ):
     try:
         normalized_path = _normalized_resource_path(resource_path)
@@ -386,7 +440,7 @@ async def mkcol(
         return _error(405, "MKCOL requires a collection path")
 
     service = get_service()
-    uri = _resource_uri(normalized_path)
+    uri = _resource_uri(request, _ctx, normalized_path)
     stat = await _safe_stat(service, uri, _ctx)
     if stat is not None:
         return _error(405, "Collection already exists")
@@ -404,7 +458,7 @@ async def mkcol(
 async def move(
     request: Request,
     resource_path: str = "",
-    _ctx: RequestContext = Depends(get_request_context),
+    _ctx: RequestContext = Depends(_write_context),
 ):
     destination = request.headers.get("Destination", "")
     if not destination:
@@ -422,10 +476,12 @@ async def move(
 
     if not normalized_path:
         return _error(405, "Moving the resources root is not supported")
+    if not destination_path:
+        return _error(405, "Replacing the resources root is not supported")
 
     service = get_service()
-    src_uri = _resource_uri(normalized_path)
-    dst_uri = _resource_uri(destination_path)
+    src_uri = _resource_uri(request, _ctx, normalized_path)
+    dst_uri = _resource_uri(request, _ctx, destination_path)
     src_stat = await _safe_stat(service, src_uri, _ctx)
     if src_stat is None:
         return _error(404, "Not found")

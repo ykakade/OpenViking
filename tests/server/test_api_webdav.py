@@ -4,11 +4,21 @@
 """Tests for the resources-only WebDAV adapter."""
 
 import xml.etree.ElementTree as ET
+from contextlib import AsyncExitStack
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
+import pytest_asyncio
 
+from openviking.server.app import create_app
+from openviking.server.auth.plugins import ApiKeyAuthPlugin
+from openviking.server.config import ServerConfig
+from openviking.server.dependencies import set_service
+from openviking.server.identity import RequestContext, Role
+from openviking.server.store_assembly import build_api_key_manager
 from openviking.utils.summarizer import Summarizer
+from openviking_cli.session.user_id import UserIdentifier
 
 
 def _dav_display_names(xml_bytes: bytes) -> list[str]:
@@ -187,3 +197,132 @@ async def test_webdav_move_and_delete_text_file(client: httpx.AsyncClient):
 
     deleted_resp = await client.get("/webdav/resources/move-space/renamed.md")
     assert deleted_resp.status_code == 404
+
+
+@pytest_asyncio.fixture
+async def alice(service):
+    """Per-config WebDAV clients that authenticate like a desktop client: HTTP Basic only."""
+    manager = build_api_key_manager("root-key-for-webdav-tests", service.viking_fs)
+    await manager.load()
+    await manager.create_account("acme", "admin")
+    key = await manager.register_user("acme", "alice", "user")
+    ctx = RequestContext(user=UserIdentifier("acme", "alice"), role=Role.USER)
+    await service.initialize_account_directories(ctx)
+    async with AsyncExitStack() as clients:
+
+        async def connect(auth=("alice", key), **webdav) -> httpx.AsyncClient:
+            app = create_app(
+                ServerConfig(root_api_key="root-key-for-webdav-tests", webdav=webdav), service
+            )
+            set_service(service)
+            app.state.api_key_manager = manager
+            app.state.auth_plugin = ApiKeyAuthPlugin()
+            return await clients.enter_async_context(
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                    auth=auth,
+                )
+            )
+
+        yield SimpleNamespace(connect=connect, key=key, ctx=ctx)
+    await manager.close()
+
+
+async def test_webdav_user_root_serves_only_the_callers_resources(alice, service):
+    private = "viking://user/alice/resources"
+    await service.viking_fs.write_file(f"{private}/docs/plan.md", "private", ctx=alice.ctx)
+    shared_client = await alice.connect()
+    client = await alice.connect(root="user")
+
+    assert (await shared_client.get("/webdav/resources/docs/plan.md")).status_code == 404
+    listing = await client.request("PROPFIND", "/webdav/resources")
+    assert listing.status_code == 207
+    assert "docs" in _dav_display_names(listing.content)
+    assert (await client.get("/webdav/resources/docs/plan.md")).text == "private"
+
+    assert (await client.put("/webdav/resources/docs/new.md", content="new")).status_code == 201
+    moved = await client.request(
+        "MOVE",
+        "/webdav/resources/docs/new.md",
+        headers={"Destination": "/webdav/resources/moved.md"},
+    )
+    assert moved.status_code == 201
+    assert await service.viking_fs.read_file(f"{private}/moved.md", ctx=alice.ctx) == "new"
+
+    # The user root is not a protected container, so an overwriting MOVE would erase it.
+    replaced = await client.request(
+        "MOVE", "/webdav/resources/docs", headers={"Destination": "/webdav/resources/"}
+    )
+    assert replaced.status_code == 405
+    assert (await client.get("/webdav/resources/docs/plan.md")).text == "private"
+
+
+async def test_webdav_unprovisioned_user_root_is_an_empty_writable_collection(alice):
+    client = await alice.connect(root="user")
+    listing = await client.request("PROPFIND", "/webdav/resources")
+    assert listing.status_code == 207
+    assert _dav_display_names(listing.content) == ["resources"]
+    assert (await client.request("PROPFIND", "/webdav/resources/missing")).status_code == 404
+    assert (await client.request("MKCOL", "/webdav/resources/notes")).status_code == 201
+    assert (await client.put("/webdav/resources/first.md", content="hi")).status_code == 201
+    listing = await client.request("PROPFIND", "/webdav/resources")
+    assert set(_dav_display_names(listing.content)) == {"resources", "notes", "first.md"}
+
+
+async def test_webdav_read_only_rejects_writes_and_keeps_reads(alice, service):
+    uri = "viking://user/alice/resources/plan.md"
+    await service.viking_fs.write_file(uri, "original", ctx=alice.ctx)
+    client = await alice.connect(root="user", read_only=True)
+    path = "/webdav/resources/plan.md"
+    read_methods = "OPTIONS, PROPFIND, GET, HEAD"
+
+    for method, target in (
+        ("PUT", path),
+        ("DELETE", path),
+        ("MKCOL", "/webdav/resources/folder"),
+        ("MOVE", path),
+    ):
+        response = await client.request(
+            method, target, headers={"Destination": "/webdav/resources/other.md"}
+        )
+        assert response.status_code == 403, method
+        assert response.headers["Allow"] == read_methods
+
+    for method in ("OPTIONS", "PROPFIND", "GET", "HEAD"):
+        response = await client.request(method, path)
+        assert response.is_success, method
+        assert response.headers["Allow"] == read_methods
+    assert (await client.get("/webdav/resources/missing.md")).headers["Allow"] == read_methods
+    assert (await client.get(path)).text == "original"
+
+
+async def test_webdav_basic_auth_challenge_and_browser_boundary(alice):
+    path = "/webdav/resources"
+    anonymous = await alice.connect(auth=None)
+    for headers in (
+        {},
+        {"Authorization": "Basic not-base64!"},
+        {"Authorization": httpx.BasicAuth("alice", "wrong")._auth_header},
+    ):
+        response = await anonymous.request("PROPFIND", path, headers=headers)
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+        assert response.headers["WWW-Authenticate"].startswith("Basic ")
+
+    origin = {"Origin": "https://evil.example"}
+    key = {"X-API-Key": alice.key}
+    client = await alice.connect()
+    assert (await client.request("PROPFIND", path)).status_code == 207
+    assert (await client.request("PROPFIND", path, headers=origin)).status_code == 403
+    assert (await anonymous.request("PROPFIND", path, headers=origin | key)).status_code == 207
+
+    # Basic stays a WebDAV-only scheme.
+    assert (await client.get("/api/v1/fs/ls", params={"uri": "viking://~"})).status_code == 401
+
+
+async def test_webdav_files_cannot_script_the_server_origin(client, service):
+    await service.viking_fs.write_file("viking://resources/page.html", "<script></script>")
+    response = await client.get("/webdav/resources/page.html")
+    assert response.headers["Content-Security-Policy"] == "sandbox"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"

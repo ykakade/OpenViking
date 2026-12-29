@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 """Authentication and authorization middleware for OpenViking multi-tenant HTTP Server."""
 
+import base64
 from typing import Optional
 
 from fastapi import Depends, Header, HTTPException, Query, Request
@@ -48,6 +49,18 @@ def _extract_api_key(x_api_key: Optional[str], authorization: Optional[str]) -> 
     if authorization and authorization.startswith("Bearer "):
         return authorization[7:]
     return None
+
+
+def _extract_basic_password(authorization: Optional[str]) -> Optional[str]:
+    """Return the password of an HTTP Basic credential, or None for other schemes."""
+    scheme, _, encoded = (authorization or "").partition(" ")
+    if scheme.lower() != "basic":
+        return None
+    try:
+        decoded = base64.b64decode(encoded.strip(), validate=True).decode("utf-8")
+    except ValueError as exc:
+        raise UnauthenticatedError("Malformed Basic credentials") from exc
+    return decoded.partition(":")[2]
 
 
 def _normalize_header_value(value: Optional[str]) -> Optional[str]:
@@ -352,6 +365,45 @@ async def get_download_request_context(
     )
     return await get_request_context(
         request, identity, x_openviking_actor_peer, x_api_key, authorization
+    )
+
+
+async def get_webdav_request_context(
+    request: Request,
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+    x_openviking_account: Optional[str] = Header(None, alias="X-OpenViking-Account"),
+    x_openviking_user: Optional[str] = Header(None, alias="X-OpenViking-User"),
+    x_openviking_actor_peer: Optional[str] = Header(None, alias="X-OpenViking-Actor-Peer"),
+) -> RequestContext:
+    """Standard auth plus HTTP Basic, the only scheme most desktop WebDAV clients send.
+
+    The Basic password is the API key; the username is left to the auth plugin. Browsers
+    replay Basic credentials on cross-origin requests by themselves, so a Basic request
+    that carries ``Origin`` is refused.
+    """
+    try:
+        password = _extract_basic_password(authorization)
+        if password is not None and "origin" in request.headers:
+            raise PermissionDeniedError("Basic credentials are not accepted from web pages")
+        identity = await resolve_identity(
+            request,
+            x_api_key or password,
+            authorization,
+            x_openviking_account,
+            x_openviking_user,
+        )
+    except UnauthenticatedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail=exc.message,
+            headers={"WWW-Authenticate": 'Basic realm="OpenViking", charset="UTF-8"'},
+        ) from exc
+    return await _build_request_context(
+        request,
+        identity,
+        actor_peer_id=normalize_actor_peer_header(x_openviking_actor_peer),
+        api_key=_extract_api_key(x_api_key, authorization),
     )
 
 

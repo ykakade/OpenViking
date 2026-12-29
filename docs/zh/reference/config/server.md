@@ -449,7 +449,7 @@ openviking-server --config /path/to/ov.conf
       <td>asyncio 线程池上限；空闲 keep-alive（应高于上游 LB 超时）</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="4">鉴权与公网</td>
+      <td class="ov-group" rowspan="5">鉴权与公网</td>
       <td class="ov-key"><code>auth_mode</code> / <code>root_api_key</code></td>
       <td class="ov-def">自动 / <code>null</code></td>
       <td><code>"dev"</code>、<code>"api_key"</code>、<code>"trusted"</code>、<code>"oidc"</code>、<code>"ldap"</code></td>
@@ -463,6 +463,11 @@ openviking-server --config /path/to/ov.conf
       <td class="ov-key"><code>temp_upload.default_mode</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td>多副本须设 <code>"shared"</code>（上限 <code>512 MiB</code>，默认保留 <code>2 d</code>，按日桶清理）</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>webdav.root</code> / <code>webdav.read_only</code></td>
+      <td class="ov-def"><code>"shared"</code> / <code>false</code></td>
+      <td>设为 <code>"user"</code> 时，<a href="../../reference/api/filesystem#桌面客户端">WebDAV</a> 提供调用者自己的 <code>viking://~/resources</code>；只读模式以 <code>403</code> 拒绝写入</td>
     </tr>
     <tr>
       <td class="ov-key"><code>cors_origins</code> / <code>with_bot</code></td>

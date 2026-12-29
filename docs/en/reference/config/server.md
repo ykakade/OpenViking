@@ -449,7 +449,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td>asyncio thread pool cap; idle keep-alive (set above upstream LB idle timeout)</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="4">Auth &amp; Public URL</td>
+      <td class="ov-group" rowspan="5">Auth &amp; Public URL</td>
       <td class="ov-key"><code>auth_mode</code> / <code>root_api_key</code></td>
       <td class="ov-def">Auto / <code>null</code></td>
       <td><code>"dev"</code>, <code>"api_key"</code>, <code>"trusted"</code>, <code>"oidc"</code>, <code>"ldap"</code></td>
@@ -463,6 +463,11 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td class="ov-key"><code>temp_upload.default_mode</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td>Set <code>"shared"</code> on multi-replica clusters (<code>512 MiB</code> cap, <code>2 d</code> default retention; day-bucket cleanup)</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>webdav.root</code> / <code>webdav.read_only</code></td>
+      <td class="ov-def"><code>"shared"</code> / <code>false</code></td>
+      <td><code>"user"</code> serves each caller's <code>viking://~/resources</code> over <a href="../../reference/api/filesystem#desktop-clients">WebDAV</a>; read-only rejects writes with <code>403</code></td>
     </tr>
     <tr>
       <td class="ov-key"><code>cors_origins</code> / <code>with_bot</code></td>
